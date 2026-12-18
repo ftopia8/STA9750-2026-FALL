@@ -1,0 +1,617 @@
+---
+title: "Are Women Gaining Ground in MoMA's Acquisitions?"
+subtitle: "STA 9750 Final Project: Individual Report (Team DATAVINCI)"
+author: "Farah Topia"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Show the code"
+    code-tools: true
+    fig-width: 9
+    fig-height: 5
+    embed-resources: false
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| code-summary: "Setup: packages, colours and helpers"
+
+# Install any missing packages, then load them all. Nothing below depends on
+# a working directory outside the project or on a hard-coded absolute path.
+pkgs <- c("tidyverse", "httr2", "gt", "scales", "patchwork", "ggrepel", "plotly")
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+}
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+set.seed(9750) # makes the bootstrap and permutation results reproducible
+
+# Team deck colours, reused in every figure so the report matches the slides
+NAVY   <- "#1F3864"
+ORANGE <- "#B5602A"
+GREY   <- "#9CA3AF"
+
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", colour = NAVY),
+      plot.title.position = "plot",
+      plot.caption = element_text(colour = "grey40", hjust = 0),
+      plot.caption.position = "plot"
+    )
+)
+
+# Small formatting helpers for inline numbers in the text
+pct  <- function(x, digits = 0) scales::percent(x, accuracy = 10^-digits)
+pts  <- function(x) sprintf("%.1f", 100 * x)          # proportion -> points
+cnt  <- function(x) scales::comma(x)
+```
+
+# Introduction
+
+## The overarching question
+
+Our team's overarching question (OQ) asks **whose art New York's two largest art museums, the Metropolitan Museum of Art and the Museum of Modern Art, collect and put on display, and whether that picture is changing.** Teammates looked at where artists were born and at whose work actually reaches the galleries; see our [summary report](summary_report.html) for the full picture. My specific question (SQ) looks at gender over time:
+
+> **Is the share of women among the artists MoMA acquires rising, and does that rise survive the obvious objections?**
+
+Time is the part of the OQ that no snapshot can answer. A collection built over a century mostly records past decisions. Who a museum buys *now* tells us whether those decisions are changing. I study MoMA only, because the Met's open-access file records no acquisition dates (one of the five data challenges in our presentation), so it cannot support a trend.
+
+## Approach in brief
+
+I count **artists, not artworks**. Each artist counts once per year in which MoMA acquired at least one single-artist work by them. Counting works would let one donation dominate a year: Sean's section of our project found that 200 of 783 recent works by women on view came from a single Sophie Calle installation. I then ask whether the trend in women's share is statistically real, whether it comes from a shift in which departments were buying, and whether MoMA's own gender records hold up against an independent source.
+
+The report follows those steps in order:
+
+1. **Acquire and clean** MoMA's two public files, and record what had to be dropped and why.
+2. **Explore** how works and artists behave differently, which shapes every later decision.
+3. **Describe** the trend in women's share from 2000 to 2025.
+4. **Test** it with a bootstrap, a permutation test and a logistic regression.
+5. **Challenge** it with three objections: large gifts, department mix and the reliability of the gender records.
+
+Each objection is one a sceptical reader would raise, and each could plausibly produce a rising line without any real change in whose work MoMA collects.
+
+# Data acquisition
+
+MoMA publishes its collection on GitHub as two CSV files. `Artworks.csv` has one row per object, including acquisition date, credit line and department. `Artists.csv` has one row per artist, with gender and a Wikidata ID. Both are downloaded once and reused afterwards. Downloading from the source, instead of committing a copy to the repository, means the report always rebuilds from MoMA's published data, and the dated download in our presentation records which version we used. The raw files are never edited: every cleaning step happens in code below, so anyone can see exactly what was changed. To cross-check gender, I query the **Wikidata SPARQL API** in batches by Wikidata ID and cache the answers, so the API is called only on the first render.
+
+```{r}
+#| label: acquire
+#| code-summary: "Download MoMA's files once and reuse local copies"
+
+DATA_DIR  <- "data"
+MOMA_BASE <- "https://media.githubusercontent.com/media/MuseumofModernArt/collection/main"
+
+#' Download a file only if no local copy exists yet.
+#'
+#' @param url  Web address of the file.
+#' @param dest Local path, relative to the project root.
+#' @return The local path, so calls can be piped straight into a reader.
+fetch_once <- function(url, dest) {
+  if (!file.exists(dest)) {
+    dir.create(dirname(dest), showWarnings = FALSE, recursive = TRUE)
+    old <- options(timeout = 600) # Artworks.csv is large
+    on.exit(options(old))
+    download.file(url, dest, mode = "wb")
+  }
+  dest
+}
+
+artworks_path <- fetch_once(paste0(MOMA_BASE, "/Artworks.csv"),
+                            file.path(DATA_DIR, "Artworks.csv"))
+artists_path  <- fetch_once(paste0(MOMA_BASE, "/Artists.csv"),
+                            file.path(DATA_DIR, "Artists_moma.csv"))
+
+# Read everything as text first; parsing is done explicitly below so that
+# no value is silently coerced by readr's guesses.
+artworks <- read_csv(
+  artworks_path,
+  col_select = c(ObjectID, Title, Artist, ConstituentID, CreditLine,
+                 Classification, Department, DateAcquired),
+  col_types = cols(.default = col_character())
+)
+
+artists <- read_csv(artists_path, col_types = cols(.default = col_character())) |>
+  transmute(
+    ConstituentID = as.integer(ConstituentID),
+    artist_name   = DisplayName,
+    gender_moma   = str_to_lower(str_trim(Gender)),
+    qid           = na_if(str_trim(`Wiki QID`), "")
+  )
+```
+
+# Data cleaning and quality control
+
+```{r}
+#| label: clean
+
+artworks <- artworks |>
+  mutate(
+    acq_date  = suppressWarnings(as.Date(DateAcquired)),
+    acq_year  = year(acq_date),
+    # ConstituentID lists every artist on a work, separated by commas
+    n_artists = str_count(ConstituentID, ",") + 1
+  )
+
+in_window <- artworks |> filter(between(acq_year, 2000, 2025))
+```
+
+## Recording quality
+
+@tbl-quality summarises the checks that decided what the analysis can use. Two choices follow from them. First, I keep only **single-artist works**, because MoMA attaches a gender to people, not to collaborations, and splitting credit across collaborators would require arbitrary weights. Second, the window ends in **2025**. The file was downloaded in December 2026, and objects acquired this year may not be catalogued yet, so 2026 would look artificially small.
+
+```{r}
+#| label: tbl-quality
+#| tbl-cap: "Data-quality checks on MoMA's artwork file"
+
+quality <- tibble(
+  check = c("All works in the file",
+            "No usable acquisition date",
+            "Acquired 2000–2025",
+            "... with more than one artist",
+            "... with no artist ID"),
+  n = c(nrow(artworks),
+        sum(is.na(artworks$acq_date)),
+        nrow(in_window),
+        sum(in_window$n_artists > 1, na.rm = TRUE),
+        sum(is.na(in_window$ConstituentID))),
+  base = c(nrow(artworks), nrow(artworks), nrow(artworks),
+           nrow(in_window), nrow(in_window))
+) |>
+  mutate(share = n / base)
+
+quality |>
+  select(-base) |>
+  gt() |>
+  cols_label(check = "Check", n = "Works", share = "Share of base") |>
+  fmt_integer(n) |>
+  fmt_percent(share, decimals = 1) |>
+  tab_source_note("Base for the \"...\" rows is works acquired 2000–2025.")
+```
+
+```{r}
+#| label: build-artist-years
+#| code-summary: "Build one row per artist per acquisition year"
+
+solo <- in_window |>
+  filter(n_artists == 1) |>
+  mutate(ConstituentID = as.integer(ConstituentID))
+
+#' Collapse works to one row per artist per year and attach gender.
+#'
+#' Department is the one in which that artist had the most works that year.
+#' Gender is "Unknown" when MoMA's record is blank.
+build_artist_years <- function(works, artist_table) {
+  works |>
+    group_by(acq_year, ConstituentID) |>
+    summarise(
+      n_works    = n(),
+      department = names(sort(table(Department), decreasing = TRUE))[1],
+      .groups    = "drop"
+    ) |>
+    left_join(artist_table, by = "ConstituentID") |>
+    mutate(gender = case_when(
+      is.na(gender_moma) | gender_moma == "" ~ "Unknown",
+      gender_moma == "female"                ~ "Female",
+      gender_moma == "male"                  ~ "Male",
+      TRUE                                   ~ "Other recorded"
+    ))
+}
+
+artist_years <- build_artist_years(solo, artists)
+
+#' Women's share of known-gender artists, by year.
+yearly_share <- function(ay) {
+  ay |>
+    group_by(acq_year) |>
+    summarise(
+      artists      = n(),
+      known        = sum(gender != "Unknown"),
+      women        = sum(gender == "Female"),
+      unknown_rate = mean(gender == "Unknown"),
+      share        = women / known,
+      .groups      = "drop"
+    )
+}
+
+#' Change in the average yearly share, 2000–04 to 2021–25.
+period_gap <- function(yr) {
+  mean(yr$share[yr$acq_year >= 2021]) - mean(yr$share[yr$acq_year <= 2004])
+}
+
+yearly    <- yearly_share(artist_years)
+early_avg <- mean(yearly$share[yearly$acq_year <= 2004])
+late_avg  <- mean(yearly$share[yearly$acq_year >= 2021])
+obs_gap   <- late_avg - early_avg
+pooled    <- sum(yearly$women) / sum(yearly$known)
+n_artists <- n_distinct(artist_years$ConstituentID)
+```
+
+An artist-year is the right unit for this question. An artist whose work MoMA acquired in 2003 and again in 2021 represents two separate decisions to collect them, so they count in both years. Ten prints by the same artist bought in one year are one decision, so they count once. Artists whose records hold a value other than female or male are kept as "Other recorded". They count toward the known-gender total but are too few to analyse on their own.
+
+The cleaned table holds **`r cnt(nrow(artist_years))` artist-years** for **`r cnt(n_artists)` distinct artists**. MoMA records no gender for `r pct(mean(artist_years$gender == "Unknown"), 1)` of them. They stay in the data as "Unknown" and are left out of the denominator of every share, so a share always means *women as a fraction of artists whose gender is recorded*.
+
+## Sampling quality
+
+Recording gaps only matter if they are uneven over time. A rise in women's share could be an artefact if unknowns were concentrated in early years and those unknowns were disproportionately women. The bottom panel of @fig-volume shows the unknown rate year by year. It never exceeds `r pct(max(yearly$unknown_rate))`, and the highest values fall in scattered earlier years rather than lining up with the rise reported below. @sec-wikidata tests the same concern directly against Wikidata.
+
+# Exploratory analysis: works versus artists
+
+```{r}
+#| label: fig-volume
+#| fig-cap: "Works acquired swing far more than artists acquired, and gender recording is steady over time"
+#| fig-height: 6.5
+
+volume <- solo |>
+  count(acq_year, name = "works") |>
+  left_join(yearly, by = "acq_year")
+
+p_volume <- volume |>
+  select(acq_year, Works = works, Artists = artists) |>
+  pivot_longer(-acq_year, names_to = "unit", values_to = "n") |>
+  ggplot(aes(acq_year, n, colour = unit)) +
+  geom_line(linewidth = 1.1) +
+  scale_colour_manual(values = c(Artists = NAVY, Works = ORANGE)) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Single-artist acquisitions per year", x = NULL, y = NULL,
+       colour = NULL) +
+  theme(legend.position = "top", legend.justification = "left")
+
+p_unknown <- ggplot(yearly, aes(acq_year, unknown_rate)) +
+  geom_col(fill = GREY) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Artists with no recorded gender", x = NULL, y = NULL)
+
+p_volume / p_unknown + plot_layout(heights = c(2, 1))
+```
+
+The top panel of @fig-volume is the clearest structure in the data. The number of **works** acquired each year swings far more than the number of **artists**. The largest swings come from single credit lines that bring in many works at once, and @tbl-gifts lists the biggest.
+
+```{r}
+#| label: tbl-gifts
+#| tbl-cap: "The largest single credit lines in a year, 2000–2025"
+
+top_gifts <- solo |>
+  count(acq_year, CreditLine, name = "works", sort = TRUE) |>
+  slice_head(n = 8)
+
+main_artist <- solo |>
+  semi_join(top_gifts, by = c("acq_year", "CreditLine")) |>
+  count(acq_year, CreditLine, Artist, name = "by_artist") |>
+  slice_max(by_artist, n = 1, by = c(acq_year, CreditLine), with_ties = FALSE)
+
+top_gifts |>
+  left_join(main_artist, by = c("acq_year", "CreditLine")) |>
+  mutate(artist_share = by_artist / works,
+         CreditLine = str_trunc(CreditLine, 60)) |>
+  select(acq_year, CreditLine, works, Artist, artist_share) |>
+  gt() |>
+  cols_label(acq_year = "Year", CreditLine = "Credit line", works = "Works",
+             Artist = "Main artist", artist_share = "Main artist's share") |>
+  fmt_integer(works) |>
+  fmt_percent(artist_share, decimals = 0) |>
+  data_color(columns = works, palette = c("white", ORANGE))
+```
+
+`r if (any(str_detect(main_artist$Artist, 'Kelly'), na.rm = TRUE)) 'The table includes the Ellsworth Kelly gift that we flagged as a data challenge in our presentation.' else ''` Why this matters for gender is shown in @fig-works-vs-artists. Here I compute women's share both ways: by works and by artists. The two lines can be far apart in a given year, because one prolific artist acquired in bulk moves the works line a lot but adds only one to the artists line. If we had counted works, MoMA's record would swing between "mostly men" and "mostly women" depending on who donated that year. **That gap between the two lines is the reason the rest of this report counts artists.**
+
+The exploration also shows a second pattern. Recent years are smaller in terms of artists than the mid-2000s, when MoMA sometimes acquired work by more than 500 artists in a single year. Fewer artists per year means each year's share is noisier, which is why the inference section below compares five-year periods rather than single years and reports intervals instead of point estimates alone.
+
+```{r}
+#| label: fig-works-vs-artists
+#| fig-cap: "Women's share depends heavily on whether works or artists are counted"
+
+by_works <- artist_years |>
+  filter(gender != "Unknown") |>
+  group_by(acq_year) |>
+  summarise(share = sum(n_works * (gender == "Female")) / sum(n_works),
+            .groups = "drop") |>
+  mutate(unit = "Counting works")
+
+bind_rows(by_works,
+          yearly |> transmute(acq_year, share, unit = "Counting artists")) |>
+  ggplot(aes(acq_year, share, colour = unit)) +
+  geom_line(linewidth = 1.1) +
+  scale_colour_manual(values = c("Counting artists" = ORANGE,
+                                 "Counting works" = GREY)) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Women's share of acquisitions, two ways",
+       x = NULL, y = NULL, colour = NULL) +
+  theme(legend.position = "top", legend.justification = "left")
+```
+
+# Results: the trend in women's share
+
+```{r}
+#| label: fig-trend
+#| fig-cap: "Women's share of artists acquired by MoMA each year, with 95% intervals"
+
+yearly_ci <- yearly |>
+  mutate(se = sqrt(share * (1 - share) / known),
+         lo = pmax(share - 1.96 * se, 0),
+         hi = pmin(share + 1.96 * se, 1))
+
+ends <- yearly_ci |> filter(acq_year %in% c(2000, 2025))
+
+ggplot(yearly_ci, aes(acq_year, share)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = ORANGE, alpha = 0.15) +
+  geom_hline(yintercept = pooled, linetype = "dashed", colour = GREY) +
+  annotate("text", x = 2000, y = pooled + 0.025, hjust = 0, colour = "grey40",
+           label = paste0("2000–25 average: ", pct(pooled))) +
+  geom_line(colour = ORANGE, linewidth = 1.3) +
+  geom_point(data = ends, colour = ORANGE, size = 3) +
+  geom_text_repel(data = ends, aes(label = pct(share)), colour = NAVY,
+                  fontface = "bold", nudge_y = 0.06, seed = 1) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.75)) +
+  labs(title = "Women's share of artists acquired, 2000–2025",
+       x = NULL, y = NULL,
+       caption = "Artists with a single-artist work acquired that year, each counted once. Unknown gender excluded.")
+```
+
+@fig-trend answers the SQ descriptively. From 2000 to roughly 2016, women make up between roughly 17% and 30% of the artists MoMA acquires. The period average is **`r pct(pooled)`**, which matches the figure on Sean's slide. From about 2017 the line rises. Women were at least 40% of artists acquired in **`r sum(yearly$share[yearly$acq_year >= 2019] >= 0.4)` of the `r sum(yearly$acq_year >= 2019)` years since 2019**. The average yearly share moves from **`r pct(early_avg)` in 2000–04 to `r pct(late_avg)` in 2021–25**, a gain of `r pts(obs_gap)` percentage points.
+
+The rise is not perfectly smooth. 2022 falls back to near the long-run average before the share climbs again, and the intervals in @fig-trend are wide in recent years because they rest on fewer artists. That is why I describe the change with five-year averages and treat any single year with caution. The direction, though, is consistent: every year from 2019 except one sits well above anything recorded between 2000 and 2016.
+
+For readers who want to explore single years, the same series is available as an interactive chart below. Hovering shows the number of known-gender artists behind each point, which makes plain how small recent years are.
+
+```{r}
+#| label: fig-interactive
+#| fig-cap: "Interactive version: hover for the counts behind each year"
+
+p_int <- ggplot(yearly, aes(acq_year, share,
+                            text = paste0(acq_year, ": ", pct(share, 1),
+                                          " women (", women, " of ", known,
+                                          " known-gender artists)"))) +
+  geom_line(aes(group = 1), colour = ORANGE, linewidth = 1) +
+  geom_point(colour = ORANGE, size = 2) +
+  scale_y_continuous(labels = percent) +
+  labs(x = NULL, y = "Women's share")
+
+ggplotly(p_int, tooltip = "text")
+```
+
+# Is the rise real? Inference
+
+Recent years are small, with as few as `r min(yearly$known[yearly$acq_year >= 2021])` known-gender artists, so single years are noisy. I therefore test the five-year comparison with three methods that do not depend on one another.
+
+```{r}
+#| label: inference
+#| code-summary: "Bootstrap, permutation test and logistic regression"
+
+periods <- artist_years |> filter(acq_year <= 2004 | acq_year >= 2021)
+REPS <- 2000
+
+# 1. Stratified bootstrap: resample artists within each year, recompute the gap
+boot_gaps <- map_dbl(seq_len(REPS), \(i) {
+  periods |>
+    slice_sample(prop = 1, replace = TRUE, by = acq_year) |>
+    yearly_share() |>
+    period_gap()
+})
+boot_ci <- quantile(boot_gaps, c(0.025, 0.975))
+
+# 2. Permutation test: shuffle gender across years among known-gender
+#    artists, which simulates "no link between year and gender"
+known_periods <- periods |> filter(gender != "Unknown")
+perm_gaps <- map_dbl(seq_len(REPS), \(i) {
+  known_periods |>
+    mutate(gender = sample(gender)) |>
+    yearly_share() |>
+    period_gap()
+})
+perm_p <- (sum(abs(perm_gaps) >= abs(obs_gap)) + 1) / (REPS + 1)
+
+# 3. Logistic regression over all 26 years: odds of an acquired artist
+#    being a woman, per five years
+logit_data <- artist_years |>
+  filter(gender != "Unknown") |>
+  mutate(female = gender == "Female", years_since_2000 = acq_year - 2000)
+fit  <- glm(female ~ years_since_2000, family = binomial, data = logit_data)
+b    <- coef(summary(fit))["years_since_2000", ]
+or5  <- exp(5 * b[["Estimate"]])
+or5_ci <- exp(5 * (b[["Estimate"]] + c(-1.96, 1.96) * b[["Std. Error"]]))
+```
+
+```{r}
+#| label: fig-inference
+#| fig-cap: "The observed gap (orange) against the bootstrap distribution (left) and the no-change null distribution (right)"
+#| fig-height: 3.8
+
+p_boot <- ggplot(tibble(gap = boot_gaps), aes(gap)) +
+  geom_histogram(bins = 40, fill = NAVY, alpha = 0.8) +
+  geom_vline(xintercept = obs_gap, colour = ORANGE, linewidth = 1.2) +
+  scale_x_continuous(labels = \(x) paste0(round(100 * x), " pts")) +
+  labs(title = "Bootstrap: how precise is the gap?", x = NULL, y = NULL)
+
+p_perm <- ggplot(tibble(gap = perm_gaps), aes(gap)) +
+  geom_histogram(bins = 40, fill = GREY) +
+  geom_vline(xintercept = obs_gap, colour = ORANGE, linewidth = 1.2) +
+  scale_x_continuous(labels = \(x) paste0(round(100 * x), " pts")) +
+  labs(title = "Permutation: could chance produce it?", x = NULL, y = NULL)
+
+p_boot + p_perm
+```
+
+The three methods answer slightly different questions. The bootstrap asks how precisely the gap is measured. It resamples artists *within* each year, so every replicate keeps the real number of artists per year, and small recent years stay as noisy as they really are. The permutation test asks whether a gap this size could arise if year and gender were unrelated. The logistic regression asks whether the trend holds across all 26 years rather than only at the two ends.
+
+All three methods point the same way. The **bootstrap** resamples artists within each year and gives a 95% interval for the gain of **`r pts(boot_ci[1])` to `r pts(boot_ci[2])` points**. The **permutation test** shuffles gender labels across years. In `r cnt(REPS)` shuffles, a gap as large as the observed one appeared with p ≈ `r signif(perm_p, 2)`. With this many shuffles, that means chance essentially never produces it. The **logistic regression** uses every year, not only the two ends. It estimates that the odds of an acquired artist being a woman multiply by **`r sprintf("%.2f", or5)`** every five years (95% CI `r sprintf("%.2f", or5_ci[1])`–`r sprintf("%.2f", or5_ci[2])`). A straight-line model understates a change that, as @fig-trend shows, is concentrated in recent years, so I treat it as a conservative summary.
+
+# Objection 1: is it just one big gift?
+
+```{r}
+#| label: stress-gifts
+
+biggest <- solo |>
+  count(acq_year, CreditLine) |>
+  slice_max(n, n = 1, by = acq_year, with_ties = FALSE)
+
+no_big_gap <- solo |>
+  anti_join(biggest, by = c("acq_year", "CreditLine")) |>
+  build_artist_years(artists) |>
+  yearly_share() |>
+  period_gap()
+```
+
+Counting artists already limits the effect of any single gift. As a further stress test, I removed each year's largest credit line entirely and reran the analysis. The gain becomes **`r pts(no_big_gap)` points**, compared with `r pts(obs_gap)` with all gifts included. `r if (no_big_gap >= obs_gap) "Removing the largest gifts makes the rise larger, not smaller, so it is not driven by a few large donations of women's work." else "The rise shrinks only slightly, so a few large donations do not explain it."` One caveat: a credit line such as "Gift of the artist" can combine several donations, so this test is deliberately blunt.
+
+# Objection 2: is it a shift between departments?
+
+MoMA's departments collect very different things. If departments with many women artists simply bought more in recent years, the overall share could rise even if no department changed its habits. To check, I apply **direct standardisation**: I reweight the 2021–25 department shares to match the 2000–04 department mix.
+
+```{r}
+#| label: standardise
+
+known_ay <- artist_years |> filter(gender != "Unknown")
+
+dept_period <- known_ay |>
+  mutate(period = case_when(acq_year <= 2004 ~ "early",
+                            acq_year >= 2021 ~ "late")) |>
+  filter(!is.na(period)) |>
+  group_by(department, period) |>
+  summarise(n = n(), share = mean(gender == "Female"), .groups = "drop") |>
+  pivot_wider(names_from = period, values_from = c(n, share))
+
+raw_early <- with(known_ay |> filter(acq_year <= 2004), mean(gender == "Female"))
+raw_late  <- with(known_ay |> filter(acq_year >= 2021), mean(gender == "Female"))
+
+std_late <- dept_period |>
+  filter(!is.na(n_early), !is.na(share_late)) |>
+  summarise(std = sum(n_early * share_late) / sum(n_early)) |>
+  pull(std)
+
+mix_explained <- (raw_late - std_late) / (raw_late - raw_early)
+```
+
+```{r}
+#| label: tbl-dept
+#| tbl-cap: "Women's share of artists acquired, by department and period"
+
+dept_period |>
+  filter(n_early >= 20, n_late >= 20) |>
+  mutate(change = share_late - share_early) |>
+  arrange(desc(change)) |>
+  select(department, n_early, share_early, n_late, share_late, change) |>
+  gt() |>
+  cols_label(department = "Department",
+             n_early = "Artists", share_early = "Women",
+             n_late = "Artists", share_late = "Women",
+             change = "Change (pts)") |>
+  tab_spanner("2000–04", columns = c(n_early, share_early)) |>
+  tab_spanner("2021–25", columns = c(n_late, share_late)) |>
+  fmt_integer(c(n_early, n_late)) |>
+  fmt_percent(c(share_early, share_late), decimals = 0) |>
+  fmt_number(change, scale_by = 100, decimals = 0, force_sign = TRUE) |>
+  data_color(columns = change, palette = c(GREY, "white", ORANGE),
+             domain = c(-0.6, 0.6)) |>
+  tab_source_note("Departments with at least 20 known-gender artists in both periods.")
+```
+
+Pooled across all known-gender artists, women's share rises from `r pct(raw_early)` to `r pct(raw_late)`. With the recent period held to the early department mix, the 2021–25 share is **`r pct(std_late)`**. Department mix therefore accounts for about **`r pct(max(mix_explained, 0))` of the rise**. `r if (mix_explained < 0.5) "Most of the gain happens within departments: @tbl-dept shows that the share rose in most of them, not just in one that happened to grow." else "A large part of the gain comes from which departments were collecting, so the headline rise partly reflects shifts in collecting areas rather than a change in every department."`
+
+# Objection 3: are MoMA's gender records trustworthy? {#sec-wikidata}
+
+```{r}
+#| label: wikidata
+#| code-summary: "Cross-check gender against Wikidata's SPARQL API (cached)"
+
+#' Ask Wikidata for the "sex or gender" (P21) of a batch of items.
+#'
+#' @param qids Character vector of Wikidata IDs such as "Q5593".
+#' @return A tibble with one row per item and gender label.
+query_wikidata_gender <- function(qids) {
+  sparql <- sprintf(
+    'SELECT ?item ?genderLabel WHERE {
+       VALUES ?item { %s }
+       ?item wdt:P21 ?gender .
+       SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+     }',
+    paste0("wd:", qids, collapse = " ")
+  )
+  resp <- request("https://query.wikidata.org/sparql") |>
+    req_body_form(query = sparql) |>
+    req_headers(Accept = "application/sparql-results+json") |>
+    req_user_agent("STA9750 student project, CUNY Baruch") |>
+    req_retry(max_tries = 3) |>
+    req_perform()
+  rows <- resp_body_json(resp)$results$bindings
+  tibble(
+    qid       = map_chr(rows, \(r) str_remove(r$item$value, ".*/")),
+    gender_wd = map_chr(rows, \(r) r$genderLabel$value)
+  )
+}
+
+safe_query <- possibly(query_wikidata_gender,
+                       otherwise = tibble(qid = character(),
+                                          gender_wd = character()))
+
+wd_cache <- file.path(DATA_DIR, "wikidata_gender.rds")
+if (file.exists(wd_cache)) {
+  wikidata <- readRDS(wd_cache)
+} else {
+  qids <- artist_years |>
+    distinct(qid) |>
+    filter(str_detect(qid, "^Q\\d+$")) |>
+    pull(qid)
+  batches  <- split(qids, ceiling(seq_along(qids) / 200))
+  wikidata <- map(batches, \(b) { Sys.sleep(1); safe_query(b) }) |> list_rbind()
+  if (nrow(wikidata) > 0) saveRDS(wikidata, wd_cache)
+}
+
+# One answer per item; items with several P21 values are marked "other"
+wikidata <- wikidata |>
+  summarise(gender_wd = if (n_distinct(gender_wd) == 1) first(gender_wd) else "other",
+            .by = qid) |>
+  mutate(gender_wd = case_when(
+    gender_wd %in% c("female", "trans woman") ~ "Female",
+    gender_wd %in% c("male", "trans man")     ~ "Male",
+    TRUE                                      ~ "Other recorded"
+  ))
+
+check <- artist_years |>
+  distinct(ConstituentID, qid, gender) |>
+  left_join(wikidata, by = "qid")
+
+has_qid   <- mean(!is.na(check$qid))
+both      <- check |> filter(gender != "Unknown", !is.na(gender_wd))
+agree     <- mean(both$gender == both$gender_wd)
+fillable  <- check |> filter(gender == "Unknown", !is.na(gender_wd))
+
+# Sensitivity: fill MoMA's blanks with Wikidata's answer and recompute
+filled_gap <- artist_years |>
+  left_join(wikidata, by = "qid") |>
+  mutate(gender = if_else(gender == "Unknown" & !is.na(gender_wd),
+                          gender_wd, gender)) |>
+  yearly_share() |>
+  period_gap()
+```
+
+The SQ only means something if MoMA's gender field is accurate and the blanks are harmless. Wikidata is maintained independently of MoMA, so it can serve as a cross-check. `r pct(has_qid)` of the artists in my data carry a Wikidata ID. Where both sources record a gender (`r cnt(nrow(both))` artists), they **agree `r pct(agree, 1)` of the time**. Wikidata also supplies a gender for `r cnt(nrow(fillable))` artists whom MoMA leaves blank. Filling those blanks and rerunning gives a gain of **`r pts(filled_gap)` points**, compared with `r pts(obs_gap)` using MoMA's records alone. The unknowns therefore do not hide or create the trend.
+
+# Limits: what this does and does not show
+
+This analysis describes **what MoMA acquired**. It does not explain **why**. Three things limit the interpretation.
+
+* **Acquisition is not a single decision.** Many works arrive as gifts, so the trend combines MoMA's choices with those of donors and artists. The data cannot separate curatorial intent from what was offered.
+* **Gender is a narrow, institutional category.** Both MoMA and Wikidata record gender as cataloguers have assigned it. Non-binary artists are a handful of records, too few to analyse separately, and "Unknown" is itself a result of how institutions keep records.
+* **Single-artist works only.** Collaborations and collectives, which make up `r pct(quality$share[4])` of works acquired in this period, are left out. If women are more or less common in collaborations, the shares here would shift.
+
+* **Cataloguing lags and revisions.** A work enters the file only once it is catalogued, and attributions and artist records are revised over time. Recent years may still be incomplete, which is one reason 2026 is excluded and recent single years are treated cautiously.
+
+A stronger causal claim would need outside evidence, such as a dated policy change or a named acquisitions fund, and a comparison museum with dated acquisitions. The Met cannot provide that comparison because it publishes no acquisition dates.
+
+# Conclusion: tying back to the overarching question
+
+Yes: **women are gaining ground in MoMA's acquisitions, and the gain is recent, large and robust.** Measured by artists, women's share was flat at about a quarter for most of 2000–2016. It reached `r pct(late_avg)` on average in 2021–25, nearly double the `r pct(early_avg)` of 2000–04. The rise holds up when tested by resampling and by permutation. It does not depend on large gifts. It is `r if (mix_explained < 0.5) "mostly not" else "partly"` explained by which departments were buying, and it survives an independent check of the gender records.
+
+For the team's OQ, this adds the dimension of time. Sean's section shows that MoMA puts a higher share of women on its walls than it acquires, and Felisita's maps where these artists come from. My section shows that **MoMA's buying itself has changed recently**: a collection built over a century changes slowly, but each year's acquisitions now include women at close to twice the rate of the early 2000s. Whether it lasts is something a rerun of this report in a few years will be able to answer. Because every step, from download to figures, is in code and the Wikidata results are cached, that rerun means rendering this document again with a fresh download, with no manual steps.
+
+Two extensions would strengthen the answer. One is adding a comparison museum that publishes acquisition dates, to see whether MoMA is leading or following a wider change. The other is linking the post-2017 rise to documented events, such as dedicated acquisition funds or exhibitions, to move from describing the change toward explaining it.
