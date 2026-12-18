@@ -13,7 +13,7 @@ format:
     code-tools: true
     fig-width: 9
     fig-height: 5
-    embed-resources: false
+    embed-resources: true
 execute:
   warning: false
   message: false
