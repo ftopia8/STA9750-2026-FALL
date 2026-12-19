@@ -8,9 +8,13 @@ format:
     toc: true
     number-sections: true
     code-fold: false
-    embed-resources: true
+    embed-resources: false
     fig-width: 9
     fig-height: 5
+filters:
+  - shinylive
+resources:
+  - mp04_hist.csv
 execute:
   warning: false
   message: false
@@ -19,7 +23,6 @@ execute:
 ::: {.callout-note collapse="true" title="AI Usage Statement"}
 Only Used AI to fix my code when it was wrong and n ot working and I couldnt figure it out.
 :::
-
 # Introduction
 
 A new CUNY faculty member has to make one decision on day one that cannot be
@@ -638,3 +641,208 @@ a period with unusually strong US stock returns and low interest rates. The
 future could be harsher. Resampling single months also ignores runs of good or
 bad years, which matter for retirees. Taxes, fees and changes to plan rules are
 not modelled. Treat the percentages as rough guides, not guarantees.
+
+
+# Extra credit: an interactive dashboard in your browser
+
+The analysis above fixes one scenario. To let a prospective employee explore
+their *own* situation, the dashboard below reruns the bootstrap simulation
+with their choices of salary, ages and withdrawal rate. It is built with
+**shinylive**: R itself runs inside the reader's browser through WebAssembly,
+so the dashboard needs no server and keeps working on the static GitHub Pages
+site.
+
+The dashboard cannot call the APIs, which would expose the keys, so the report
+saves the cleaned monthly data as a small CSV that is published next to this
+page. The app downloads that file when it starts.
+
+```{r}
+#| label: export-for-dashboard
+
+# Published alongside the page (see `resources:` in the header)
+write_csv(hist_data |> select(date, all_of(SERIES)), "mp04_hist.csv")
+```
+
+::: {.callout-note}
+The dashboard takes 20–40 seconds to start the first time, while your browser
+downloads R. Simulations with 1,000 histories take a few seconds each.
+:::
+
+```{shinylive-r}
+#| standalone: true
+#| viewerHeight: 900
+
+library(shiny)
+library(bslib)
+library(ggplot2)
+
+# Data published with the report on GitHub Pages
+DATA_URL <- "https://ftopia8.github.io/STA9750-2026-FALL/mp04_hist.csv"
+
+hist_data <- tryCatch(
+  {
+    download.file(DATA_URL, "hist.csv", quiet = TRUE)
+    read.csv("hist.csv")
+  },
+  error = function(e) NULL
+)
+
+# ---- Plan rules (same as in the report, written in base R) ----
+contribution_rate <- function(s) {
+  ifelse(s <= 45000, 0.03, ifelse(s <= 55000, 0.035,
+    ifelse(s <= 75000, 0.045, ifelse(s <= 100000, 0.0575, 0.06))))
+}
+
+trs_annual_benefit <- function(fas, years) {
+  if (years < 20) 0.0167 * fas * years
+  else if (years == 20) 0.0175 * fas * years
+  else (0.35 + 0.02 * (years - 20)) * fas
+}
+
+trs_cola <- function(infl) pmin(pmax(ceiling(0.5 * infl * 1000) / 1000, 0.01), 0.03)
+
+orp_return <- function(df, age) {
+  w_us <- ifelse(age < 50, 0.54, ifelse(age < 60, 0.47, ifelse(age < 75, 0.34, 0.19)))
+  w_in <- ifelse(age < 50, 0.36, ifelse(age < 60, 0.32, ifelse(age < 75, 0.23, 0.13)))
+  w_bd <- ifelse(age < 50, 0.10, ifelse(age < 60, 0.21, ifelse(age < 75, 0.43, 0.62)))
+  w_sh <- ifelse(age >= 75, 0.06, 0)
+  w_us * df$us_equity + w_in * df$intl_equity + w_bd * df$bonds + w_sh * df$short_debt
+}
+
+simulate_one <- function(work, retire, salary0, hire_age, rate) {
+  nw <- nrow(work)
+  nr <- nrow(retire)
+  sal <- salary0 / 12 * cumprod(c(1, 1 + work$wage_growth[-nw]))
+  ann <- 12 * sal
+  contrib <- sal * (contribution_rate(ann) + ifelse(seq_len(nw) <= 84, 0.08, 0.10))
+  r_w <- orp_return(work, hire_age + (seq_len(nw) - 1) / 12)
+  bal <- 0
+  for (t in seq_len(nw)) bal <- bal * (1 + r_w[t]) + contrib[t]
+  bal0 <- bal
+
+  trs <- numeric(nr)
+  trs[1] <- trs_annual_benefit(mean(tail(ann, 36)), nw / 12) / 12
+  r_r <- orp_return(retire, hire_age + nw / 12 + (seq_len(nr) - 1) / 12)
+  wd <- rate * bal0 / 12
+  orp <- numeric(nr)
+  path <- numeric(nr)
+  for (t in seq_len(nr)) {
+    if (t > 1) {
+      trs[t] <- trs[t - 1]
+      if (t %% 12 == 1) {
+        trs[t] <- trs[t] * (1 + trs_cola(prod(1 + retire$inflation[(t - 12):(t - 1)]) - 1))
+      }
+    }
+    orp[t] <- min(wd, bal)
+    bal <- (bal - orp[t]) * (1 + r_r[t])
+    path[t] <- bal
+  }
+  defl <- cumprod(c(1, 1 + retire$inflation[-nr]))
+  list(
+    summary = c(
+      trs_real = mean(trs / defl), orp_real = mean(orp / defl),
+      trs_first = trs[1], orp_first = orp[1],
+      ran_out = any(path <= 0), bequest = max(bal, 0)
+    ),
+    path = path
+  )
+}
+
+money <- function(x) paste0("$", formatC(round(x), big.mark = ",", format = "d"))
+
+# ---- Interface ----
+ui <- page_sidebar(
+  title = "TRS or ORP? Explore your own scenario",
+  sidebar = sidebar(
+    numericInput("salary", "Starting salary ($)", 80000, min = 30000, max = 300000, step = 5000),
+    sliderInput("hire_age", "Age at hire", 25, 60, 45),
+    sliderInput("retire_age", "Retirement age", 55, 75, 65),
+    sliderInput("death_age", "Planning horizon (age)", 75, 100, 90),
+    sliderInput("rate", "ORP withdrawal rate", 0.02, 0.07, 0.04, step = 0.005),
+    sliderInput("n_sims", "Bootstrap histories", 100, 1000, 300, step = 100),
+    actionButton("run", "Run simulation", class = "btn-primary")
+  ),
+  uiOutput("status"),
+  layout_columns(
+    value_box("Chance the ORP runs out", textOutput("p_out")),
+    value_box("Chance ORP beats TRS (avg. real income)", textOutput("p_beat")),
+    value_box("Median left to heirs (ORP)", textOutput("bequest"))
+  ),
+  layout_columns(
+    card(card_header("Average monthly income, today's dollars"), plotOutput("income")),
+    card(card_header("ORP balance through retirement"), plotOutput("balance"))
+  )
+)
+
+server <- function(input, output, session) {
+  results <- reactive({
+    req(!is.null(hist_data))
+    validate(
+      need(input$retire_age > input$hire_age, "Retirement age must be after hire age."),
+      need(input$death_age > input$retire_age, "Planning horizon must be after retirement.")
+    )
+    nw <- (input$retire_age - input$hire_age) * 12
+    nr <- (input$death_age - input$retire_age) * 12
+    n <- nrow(hist_data)
+    withProgress(message = "Simulating", value = 0, {
+      sims <- lapply(seq_len(input$n_sims), function(i) {
+        incProgress(1 / input$n_sims)
+        simulate_one(
+          hist_data[sample.int(n, nw, replace = TRUE), ],
+          hist_data[sample.int(n, nr, replace = TRUE), ],
+          input$salary, input$hire_age, input$rate
+        )
+      })
+    })
+    list(
+      summary = as.data.frame(do.call(rbind, lapply(sims, `[[`, "summary"))),
+      paths = do.call(rbind, lapply(sims, `[[`, "path"))
+    )
+  }) |>
+    bindEvent(input$run, ignoreNULL = FALSE)
+
+  output$status <- renderUI({
+    if (is.null(hist_data)) {
+      div(class = "alert alert-warning",
+          "The data file could not be downloaded. Check DATA_URL and that mp04_hist.csv is published.")
+    }
+  })
+
+  output$p_out <- renderText(paste0(round(100 * mean(results()$summary$ran_out)), "%"))
+  output$p_beat <- renderText({
+    s <- results()$summary
+    paste0(round(100 * mean(s$orp_real > s$trs_real)), "%")
+  })
+  output$bequest <- renderText(money(median(results()$summary$bequest)))
+
+  output$income <- renderPlot({
+    s <- results()$summary
+    df <- data.frame(
+      plan = rep(c("TRS", "ORP"), each = nrow(s)),
+      income = c(s$trs_real, s$orp_real)
+    )
+    ggplot(df, aes(income, fill = plan)) +
+      geom_density(alpha = 0.6, colour = NA) +
+      scale_fill_manual(values = c(TRS = "#1F3864", ORP = "#B5602A")) +
+      scale_x_continuous(labels = money) +
+      labs(x = NULL, y = NULL, fill = NULL) +
+      theme_minimal(base_size = 13)
+  })
+
+  output$balance <- renderPlot({
+    q <- apply(results()$paths, 2, quantile, probs = c(0.05, 0.5, 0.95))
+    df <- data.frame(
+      age = input$retire_age + (seq_len(ncol(q)) - 1) / 12,
+      lo = q[1, ], mid = q[2, ], hi = q[3, ]
+    )
+    ggplot(df, aes(age)) +
+      geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#B5602A", alpha = 0.2) +
+      geom_line(aes(y = mid), colour = "#B5602A", linewidth = 1.2) +
+      scale_y_continuous(labels = money) +
+      labs(x = "Age", y = NULL, caption = "Median and middle 90% of histories") +
+      theme_minimal(base_size = 13)
+  })
+}
+
+shinyApp(ui, server)
+```
