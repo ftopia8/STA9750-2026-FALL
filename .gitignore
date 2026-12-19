@@ -6,3 +6,10 @@
 /.quarto/
 **/*.quarto_ipynb
 data/
+fred_key.txt
+alphavantage_key.txt
+data/mp04/
+fred_key.txt
+alphavantage_key.txt
+data/mp04/
+*.bspf

@@ -1,0 +1,640 @@
+---
+title: "TRS or ORP? A Monte Carlo Look at CUNY's Retirement Plans"
+subtitle: "STA 9750 Mini-Project #04 FALL 2026"
+author: "Farah Topia"
+date: Dec 19 2026
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-fold: false
+    embed-resources: true
+    fig-width: 9
+    fig-height: 5
+execute:
+  warning: false
+  message: false
+---
+
+::: {.callout-note collapse="true" title="AI Usage Statement"}
+Only Used AI to fix my code when it was wrong and n ot working and I couldnt figure it out.
+:::
+
+# Introduction
+
+A new CUNY faculty member has to make one decision on day one that cannot be
+undone: join the **Teachers Retirement System (TRS)**, a defined-benefit
+pension, or the **Optional Retirement Plan (ORP)**, a defined-contribution
+account invested in the market. TRS promises a predictable lifetime income.
+ORP offers more upside and leaves money to heirs, but its income depends on
+markets and on how fast the retiree spends.
+
+This report compares the two plans with about 20 years of real data on wages,
+inflation and market returns, first historically, then at long-run average
+rates, and finally with 1,000 bootstrap "alternative histories" to measure
+risk. Taxes are ignored throughout.
+
+```{r}
+#| label: setup
+
+pkgs <- c("tidyverse", "httr2", "gt", "scales", "patchwork")
+missing_pkgs <- setdiff(pkgs, rownames(installed.packages()))
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+}
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+set.seed(9750)
+
+NAVY <- "#1F3864"
+ORANGE <- "#B5602A"
+GREY <- "#9CA3AF"
+PLAN_COLOURS <- c(TRS = NAVY, ORP = ORANGE)
+
+theme_set(
+  theme_minimal(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.title = element_text(face = "bold", colour = NAVY),
+      plot.title.position = "plot"
+    )
+)
+
+dollars <- scales::label_dollar(accuracy = 1)
+pct <- function(x, digits = 0) scales::percent(x, accuracy = 10^-digits)
+
+# ---- Scenario for the prospective employee (change these to explore) ----
+START_SALARY <- 80000 # starting annual salary, in dollars
+HIRE_AGE <- 45 # age at hire; ~20 years of data puts retirement near 65
+DEATH_AGE <- 90 # planning horizon
+WITHDRAWAL_RATE <- 0.04 # ORP annual withdrawal as a share of the balance
+N_SIMS <- 1000 # bootstrap histories (assignment minimum is 200)
+```
+
+# Data acquisition
+
+## API keys
+
+Both data providers need a free key. Each key lives in a one-line text file
+in the project folder. The code reads it with `readLines()` and never prints
+it. **Add both file names to `.gitignore`** so the keys never reach GitHub.
+
+```{r}
+#| label: keys
+
+AV_KEY_FILE <- "alphavantage_key.txt"
+FRED_KEY_FILE <- "fred_key.txt"
+
+#' Read an API key from a one-line text file without printing it.
+read_key <- function(file) {
+  if (!file.exists(file)) {
+    stop("Save your API key as one line in '", file,
+         "' and list that file in .gitignore.")
+  }
+  trimws(readLines(file, warn = FALSE)[1])
+}
+```
+
+## Downloading the series
+
+I call both APIs directly with `httr2`, without wrapper packages, and cache
+each series as an `.rds` file. Each API is therefore contacted only once.
+This matters because AlphaVantage's free tier allows only a handful of
+requests per day.
+
+| Input | Source | Series |
+|---|---|---|
+| Wage growth | FRED | Average hourly earnings, private sector (`CES0500000003`) |
+| Inflation | FRED | Consumer Price Index (`CPIAUCSL`) |
+| Short-term debt | FRED | 2-year Treasury yield (`DGS2`), monthly average |
+| US equities | AlphaVantage | S&P 500 ETF (`SPY`), dividend-adjusted |
+| International equities | AlphaVantage | MSCI EAFE ETF (`EFA`), dividend-adjusted |
+| Bonds | AlphaVantage | US Aggregate Bond ETF (`AGG`), dividend-adjusted |
+
+```{r}
+#| label: fetch-functions
+
+cache_path <- function(name) {
+  dir.create(file.path("data", "mp04"), recursive = TRUE, showWarnings = FALSE)
+  file.path("data", "mp04", paste0(name, ".rds"))
+}
+
+#' Monthly observations of a FRED series (monthly averages of daily data).
+fetch_fred <- function(series_id, start = "2005-01-01") {
+  cache <- cache_path(paste0("fred_", series_id))
+  if (file.exists(cache)) {
+    return(readRDS(cache))
+  }
+  obs <- request("https://api.stlouisfed.org/fred/series/observations") |>
+    req_url_query(
+      series_id = series_id,
+      api_key = read_key(FRED_KEY_FILE),
+      file_type = "json",
+      frequency = "m",
+      aggregation_method = "avg",
+      observation_start = start
+    ) |>
+    req_perform() |>
+    resp_body_json() |>
+    pluck("observations")
+
+  out <- tibble(
+    date = as.Date(map_chr(obs, "date")),
+    value = suppressWarnings(as.numeric(map_chr(obs, "value"))) # "." = NA
+  )
+  saveRDS(out, cache)
+  out
+}
+
+#' Month-end dividend-adjusted prices of a ticker from AlphaVantage.
+fetch_av_monthly <- function(symbol) {
+  cache <- cache_path(paste0("av_", symbol))
+  if (file.exists(cache)) {
+    return(readRDS(cache))
+  }
+  body <- request("https://www.alphavantage.co/query") |>
+    req_url_query(
+      `function` = "TIME_SERIES_MONTHLY_ADJUSTED",
+      symbol = symbol,
+      apikey = read_key(AV_KEY_FILE)
+    ) |>
+    req_perform() |>
+    resp_body_json()
+
+  series <- body[["Monthly Adjusted Time Series"]]
+  if (is.null(series)) {
+    # Rate-limit and key problems come back as a message, not an HTTP error
+    stop("AlphaVantage returned no data for ", symbol, ": ",
+         paste(unlist(body), collapse = " "))
+  }
+  out <- tibble(
+    date = floor_date(as.Date(names(series)), "month"),
+    adj_close = as.numeric(map_chr(series, "5. adjusted close"))
+  ) |>
+    arrange(date)
+  saveRDS(out, cache)
+  Sys.sleep(15) # stay inside the free tier's per-minute limit
+  out
+}
+```
+
+```{r}
+#| label: build-data
+
+monthly_return <- function(prices, name) {
+  prices |>
+    arrange(date) |>
+    transmute(date, "{name}" := adj_close / lag(adj_close) - 1)
+}
+
+growth <- function(df, name) {
+  df |>
+    arrange(date) |>
+    transmute(date, "{name}" := value / lag(value) - 1)
+}
+
+this_month <- floor_date(Sys.Date(), "month")
+
+hist_data <- list(
+  growth(fetch_fred("CES0500000003"), "wage_growth"),
+  growth(fetch_fred("CPIAUCSL"), "inflation"),
+  monthly_return(fetch_av_monthly("SPY"), "us_equity"),
+  monthly_return(fetch_av_monthly("EFA"), "intl_equity"),
+  monthly_return(fetch_av_monthly("AGG"), "bonds"),
+  # A yield is an annual percentage; one month's return is yield / 12
+  fetch_fred("DGS2") |> transmute(date, short_debt = value / 100 / 12)
+) |>
+  reduce(inner_join, by = "date") |>
+  drop_na() |>
+  filter(date < this_month) # the current month is still incomplete
+
+SERIES <- c("wage_growth", "inflation", "us_equity",
+            "intl_equity", "bonds", "short_debt")
+SERIES_LABELS <- c(
+  wage_growth = "Wage growth", inflation = "Inflation",
+  us_equity = "US equities", intl_equity = "International equities",
+  bonds = "Bonds", short_debt = "Short-term debt"
+)
+```
+
+The joined table covers **`r nrow(hist_data)` months**, from
+`r format(min(hist_data$date), "%B %Y")` to
+`r format(max(hist_data$date), "%B %Y")`. The start is set by the wage series,
+which FRED publishes from 2006.
+
+# Initial analysis
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Long-run behaviour of each input, monthly data"
+
+long_run <- hist_data |>
+  summarise(across(all_of(SERIES), mean))
+
+hist_data |>
+  pivot_longer(all_of(SERIES), names_to = "series") |>
+  summarise(
+    monthly_mean = mean(value),
+    annual_mean = (1 + mean(value))^12 - 1,
+    annual_sd = sd(value) * sqrt(12),
+    worst = min(value),
+    best = max(value),
+    .by = series
+  ) |>
+  mutate(series = SERIES_LABELS[series]) |>
+  gt() |>
+  cols_label(
+    series = "Series", monthly_mean = "Monthly mean",
+    annual_mean = "Annualised mean", annual_sd = "Annualised volatility",
+    worst = "Worst month", best = "Best month"
+  ) |>
+  fmt_percent(-series, decimals = 2)
+```
+
+@tbl-summary sets out the trade-off at the heart of the decision. Equities
+averaged far more than bonds or short-term debt but swung wildly month to
+month. Wages and prices grew slowly and steadily. The long-run monthly averages
+in the first column feed the fixed-rate analysis below.
+
+```{r}
+#| label: fig-growth
+#| fig-cap: "Growth of $1 in each series over the study period"
+
+hist_data |>
+  arrange(date) |>
+  mutate(across(all_of(SERIES), \(x) cumprod(1 + x))) |>
+  pivot_longer(all_of(SERIES), names_to = "series") |>
+  mutate(series = SERIES_LABELS[series]) |>
+  ggplot(aes(date, value, colour = series)) +
+  geom_line(linewidth = 1) +
+  scale_y_log10(labels = dollar) +
+  labs(
+    title = "What $1 became, by asset and index",
+    x = NULL, y = "Value of $1 (log scale)", colour = NULL
+  )
+```
+
+```{r}
+#| label: fig-correlation
+#| fig-cap: "Kendall rank correlations between the monthly series"
+#| fig-height: 5.5
+
+cor(hist_data[SERIES], method = "kendall") |>
+  as_tibble(rownames = "a") |>
+  pivot_longer(-a, names_to = "b", values_to = "tau") |>
+  mutate(across(c(a, b), \(x) factor(SERIES_LABELS[x], SERIES_LABELS))) |>
+  ggplot(aes(a, b, fill = tau)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", tau)), size = 3.5) +
+  scale_fill_gradient2(low = NAVY, mid = "white", high = ORANGE, limits = c(-1, 1)) +
+  labs(title = "US and international equities move together", x = NULL, y = NULL,
+       fill = "Kendall's τ") +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+The two equity series are strongly correlated, so holding both diversifies
+less than it might seem. Bonds are close to uncorrelated with equities, which
+is why the ORP shifts into them with age.
+
+# Implementing the two plans
+
+The plan rules follow the assignment. TRS employee contributions rise with
+salary from 3% to 6%. The pension is based on the average salary of the final
+three years and the years of service, and it rises each year by a
+cost-of-living adjustment (COLA) of half of inflation, rounded up to 0.1%, kept
+between 1% and 3%. ORP members pay the same employee rates. CUNY adds 8% for
+the first seven years and 10% after that, invested in an age-based mix that
+becomes more conservative over time.
+
+```{r}
+#| label: plan-functions
+
+#' TRS Tier VI employee contribution rate for an annual salary.
+contribution_rate <- function(annual_salary) {
+  case_when(
+    annual_salary <= 45000 ~ 0.03,
+    annual_salary <= 55000 ~ 0.035,
+    annual_salary <= 75000 ~ 0.045,
+    annual_salary <= 100000 ~ 0.0575,
+    TRUE ~ 0.06
+  )
+}
+
+#' TRS annual pension from final average salary (FAS) and years of service.
+trs_annual_benefit <- function(fas, years) {
+  if (years < 20) {
+    0.0167 * fas * years
+  } else if (years == 20) {
+    0.0175 * fas * years
+  } else {
+    (0.35 + 0.02 * (years - 20)) * fas
+  }
+}
+
+#' TRS COLA: half of the past year's inflation, rounded up to 0.1%,
+#' never below 1% or above 3%.
+trs_cola <- function(inflation_12m) {
+  pmin(pmax(ceiling(0.5 * inflation_12m * 1000) / 1000, 0.01), 0.03)
+}
+
+#' ORP monthly portfolio return for a given age (age-based allocation).
+orp_return <- function(df, age) {
+  w_us <- case_when(age < 50 ~ 0.54, age < 60 ~ 0.47, age < 75 ~ 0.34, TRUE ~ 0.19)
+  w_intl <- case_when(age < 50 ~ 0.36, age < 60 ~ 0.32, age < 75 ~ 0.23, TRUE ~ 0.13)
+  w_bond <- case_when(age < 50 ~ 0.10, age < 60 ~ 0.21, age < 75 ~ 0.43, TRUE ~ 0.62)
+  w_short <- if_else(age >= 75, 0.06, 0)
+  w_us * df$us_equity + w_intl * df$intl_equity +
+    w_bond * df$bonds + w_short * df$short_debt
+}
+
+#' Simulate one full career and retirement under both plans.
+#'
+#' @param work    Monthly data for the working years (one row per month).
+#' @param retire  Monthly data for the retirement years.
+#' @param withdrawal_rate Annual ORP withdrawal as a share of the balance at
+#'   retirement, taken as a fixed monthly dollar amount.
+#' @return A list with monthly TRS and ORP income, ORP balances and summaries.
+simulate_plans <- function(work, retire, start_salary = START_SALARY,
+                           hire_age = HIRE_AGE,
+                           withdrawal_rate = WITHDRAWAL_RATE) {
+  n_work <- nrow(work)
+  n_ret <- nrow(retire)
+
+  # Working years: salary grows with wages; ORP contributions compound
+  salary_m <- start_salary / 12 * cumprod(c(1, 1 + work$wage_growth[-n_work]))
+  annual <- 12 * salary_m
+  employee <- contribution_rate(annual)
+  employer <- if_else(seq_len(n_work) <= 84, 0.08, 0.10)
+  r_work <- orp_return(work, hire_age + (seq_len(n_work) - 1) / 12)
+
+  balance <- 0
+  for (t in seq_len(n_work)) {
+    balance <- balance * (1 + r_work[t]) + salary_m[t] * (employee[t] + employer[t])
+  }
+  orp_at_retirement <- balance
+
+  # TRS pension at retirement
+  fas <- mean(tail(annual, 36))
+  trs <- numeric(n_ret)
+  trs[1] <- trs_annual_benefit(fas, n_work / 12) / 12
+
+  # Retirement years
+  retire_age <- hire_age + n_work / 12
+  r_ret <- orp_return(retire, retire_age + (seq_len(n_ret) - 1) / 12)
+  withdrawal <- withdrawal_rate * orp_at_retirement / 12
+  orp <- numeric(n_ret)
+  orp_balance <- numeric(n_ret)
+
+  for (t in seq_len(n_ret)) {
+    if (t > 1) {
+      trs[t] <- trs[t - 1]
+      if (t %% 12 == 1) { # yearly COLA from the past 12 months' inflation
+        trs[t] <- trs[t] * (1 + trs_cola(prod(1 + retire$inflation[(t - 12):(t - 1)]) - 1))
+      }
+    }
+    orp[t] <- min(withdrawal, balance)
+    balance <- (balance - orp[t]) * (1 + r_ret[t])
+    orp_balance[t] <- balance
+  }
+
+  # Deflator: price level relative to the first month of retirement
+  deflator <- cumprod(c(1, 1 + retire$inflation[-n_ret]))
+
+  list(
+    trs = trs, orp = orp, orp_balance = orp_balance,
+    trs_real = trs / deflator, orp_real = orp / deflator,
+    orp_at_retirement = orp_at_retirement,
+    final_salary = annual[n_work],
+    trs_contributions = sum(salary_m * employee),
+    ran_out = any(orp_balance <= 0),
+    bequest = balance
+  )
+}
+```
+
+# Historical comparison
+
+Suppose our employee was hired in the first month of the data at
+`r dollars(START_SALARY)` and age `r HIRE_AGE`, and retired at the end of the
+last month. What would each plan pay in the first month of retirement?
+
+```{r}
+#| label: historical
+
+retire_age <- HIRE_AGE + nrow(hist_data) / 12
+n_retire <- round((DEATH_AGE - retire_age) * 12)
+
+# The retirement months themselves are not used for month one
+historical <- simulate_plans(hist_data, hist_data[rep(1, n_retire), ])
+```
+
+After `r round(nrow(hist_data) / 12, 1)` years, the employee retires at
+`r round(retire_age)` with a final salary of
+`r dollars(historical$final_salary)`. In the first month of retirement:
+
+* **TRS** pays **`r dollars(historical$trs[1])` a month** for life.
+* **ORP** has built a balance of
+  **`r dollars(historical$orp_at_retirement)`**. At a
+  `r pct(WITHDRAWAL_RATE)` withdrawal rate, it pays
+  **`r dollars(historical$orp[1])` a month**.
+
+In this historical scenario, the first month of retirement favours
+**`r if (historical$orp[1] > historical$trs[1]) "the ORP" else "TRS"`**. The
+period included strong US stock returns after 2009, which helped the ORP.
+Under TRS, the employee also paid
+`r dollars(historical$trs_contributions)` in contributions over the career,
+money that buys the pension but is not an account the employee owns.
+
+# Fixed-rate projection
+
+Next, I project each plan from retirement to age `r DEATH_AGE`, assuming every
+month after retirement earns exactly the long-run average.
+
+```{r}
+#| label: fixed-rate
+
+fixed <- simulate_plans(hist_data, long_run[rep(1, n_retire), ])
+
+fixed_paths <- tibble(
+  age = retire_age + (seq_len(n_retire) - 1) / 12,
+  TRS = fixed$trs, ORP = fixed$orp,
+  gap = fixed$trs - fixed$orp
+)
+```
+
+```{r}
+#| label: fig-fixed
+#| fig-cap: "Monthly retirement income at long-run average rates"
+
+fixed_paths |>
+  pivot_longer(c(TRS, ORP), names_to = "plan", values_to = "income") |>
+  ggplot(aes(age, income, colour = plan)) +
+  geom_line(linewidth = 1.2) +
+  scale_colour_manual(values = PLAN_COLOURS) +
+  scale_y_continuous(labels = dollars) +
+  labs(title = "TRS rises with inflation; the ORP withdrawal stays flat",
+       x = "Age", y = "Monthly income (nominal)", colour = NULL)
+```
+
+At average rates:
+
+* Average monthly income is **`r dollars(mean(fixed$trs))` under TRS** and
+  **`r dollars(mean(fixed$orp))` under ORP**.
+* The monthly gap (TRS minus ORP) ranges from `r dollars(min(fixed_paths$gap))`
+  to `r dollars(max(fixed_paths$gap))`. TRS's COLA gradually widens it, while
+  the ORP withdrawal is a fixed dollar amount.
+* The ORP **`r if (fixed$ran_out) "runs out of money before" else "does not run out before"`**
+  age `r DEATH_AGE`, and leaves **`r dollars(max(fixed$bequest, 0))`** to
+  heirs. Withdrawing 4% while the portfolio earns more than that lets the
+  balance keep growing.
+
+# Monte Carlo analysis
+
+Average rates hide the real risk, which is a bad *sequence* of returns. To
+measure it, I build `r scales::comma(N_SIMS)` alternative histories by
+resampling months from the data with replacement, separately for the working
+and retirement years. Each history runs through both plans at withdrawal
+rates of 3%, 4% and 5%. Resampling whole months keeps the link between stocks,
+bonds, wages and inflation within each month.
+
+```{r}
+#| label: monte-carlo
+
+RATES <- c(0.03, 0.04, 0.05)
+n_work <- nrow(hist_data)
+
+mc <- map(seq_len(N_SIMS), \(i) {
+  work <- slice_sample(hist_data, n = n_work, replace = TRUE)
+  retire <- slice_sample(hist_data, n = n_retire, replace = TRUE)
+  map(RATES, \(rate) {
+    s <- simulate_plans(work, retire, withdrawal_rate = rate)
+    tibble(
+      sim = i, rate = rate,
+      trs_first = s$trs[1], orp_first = s$orp[1],
+      trs_avg_real = mean(s$trs_real), orp_avg_real = mean(s$orp_real),
+      ran_out = s$ran_out, bequest = max(s$bequest, 0),
+      orp_at_retirement = s$orp_at_retirement,
+      balance_path = list(s$orp_balance)
+    )
+  }) |>
+    list_rbind()
+}) |>
+  list_rbind()
+
+at_4 <- mc |> filter(rate == 0.04)
+```
+
+```{r}
+#| label: fig-mc-income
+#| fig-cap: "Average monthly retirement income in today's dollars across bootstrap histories (4% withdrawals)"
+
+at_4 |>
+  select(sim, TRS = trs_avg_real, ORP = orp_avg_real) |>
+  pivot_longer(-sim, names_to = "plan", values_to = "income") |>
+  ggplot(aes(income, fill = plan)) +
+  geom_density(alpha = 0.6, colour = NA) +
+  scale_fill_manual(values = PLAN_COLOURS) +
+  scale_x_continuous(labels = dollars) +
+  labs(title = "TRS is narrow and predictable; the ORP is wide and uncertain",
+       x = "Average monthly income, inflation-adjusted", y = NULL, fill = NULL)
+```
+
+```{r}
+#| label: fig-mc-balance
+#| fig-cap: "ORP balance through retirement across bootstrap histories (4% withdrawals)"
+
+balance_bands <- do.call(rbind, at_4$balance_path) |>
+  apply(2, quantile, probs = c(0.05, 0.25, 0.5, 0.75, 0.95)) |>
+  t() |>
+  as_tibble(.name_repair = ~ c("p05", "p25", "p50", "p75", "p95")) |>
+  mutate(age = retire_age + (row_number() - 1) / 12)
+
+ggplot(balance_bands, aes(age)) +
+  geom_ribbon(aes(ymin = p05, ymax = p95), fill = ORANGE, alpha = 0.15) +
+  geom_ribbon(aes(ymin = p25, ymax = p75), fill = ORANGE, alpha = 0.3) +
+  geom_line(aes(y = p50), colour = ORANGE, linewidth = 1.2) +
+  scale_y_continuous(labels = dollars) +
+  labs(title = "Most ORP paths grow; the bottom tail runs dry",
+       subtitle = "Median, middle 50% and middle 90% of simulated balances",
+       x = "Age", y = "ORP balance (nominal)")
+```
+
+```{r}
+#| label: tbl-mc
+#| tbl-cap: "Bootstrap results by ORP withdrawal rate"
+
+mc_summary <- mc |>
+  summarise(
+    p_run_out = mean(ran_out),
+    p_orp_higher_first = mean(orp_first > trs_first),
+    p_orp_higher_avg = mean(orp_avg_real > trs_avg_real),
+    median_bequest = median(bequest),
+    .by = rate
+  )
+
+mc_summary |>
+  gt() |>
+  cols_label(
+    rate = "Withdrawal rate",
+    p_run_out = "P(ORP runs out before 90)",
+    p_orp_higher_first = "P(ORP > TRS, first month)",
+    p_orp_higher_avg = "P(ORP > TRS, average real income)",
+    median_bequest = "Median amount left to heirs"
+  ) |>
+  fmt_percent(rate, decimals = 0) |>
+  fmt_percent(starts_with("p_"), decimals = 0) |>
+  fmt_currency(median_bequest, decimals = 0)
+
+s4 <- mc_summary |> filter(rate == 0.04)
+s5 <- mc_summary |> filter(rate == 0.05)
+```
+
+Across `r scales::comma(N_SIMS)` histories at the 4% rule:
+
+* The ORP **runs out before age `r DEATH_AGE` in `r pct(s4$p_run_out)`** of
+  histories. At 5%, that rises to `r pct(s5$p_run_out)`.
+* The ORP pays more than TRS in the first month in
+  `r pct(s4$p_orp_higher_first)` of histories. Averaged over retirement in
+  inflation-adjusted terms, it pays more in only
+  `r pct(s4$p_orp_higher_avg)`, because a fixed withdrawal loses purchasing
+  power while TRS rises with inflation.
+* The ORP's main advantage is what is left over. The median history leaves
+  **`r dollars(s4$median_bequest)`** to heirs, while TRS leaves nothing.
+
+On this evidence, **4% is `r if (s4$p_run_out <= 0.1) "a reasonable" else "a risky"` withdrawal rate** for someone
+retiring around `r round(retire_age)`, and 5% clearly raises the risk of
+running out.
+
+# Recommendation
+
+::: {.callout-tip title="For a new hire at about age 45 earning around $80,000"}
+**Choose TRS if a secure, inflation-protected income matters most. Choose the
+ORP only if you are comfortable with market risk and value leaving money to
+heirs.**
+:::
+
+As a financial adviser, I would put it this way. Under TRS, your retirement
+income is close to certain: about `r dollars(historical$trs[1])` a month in
+the historical scenario, rising with inflation every year for as long as you
+live. The ORP will *probably* give you a similar or higher starting income, and
+it usually leaves a sizeable sum to your family. Its average real income,
+however, beats TRS in only `r pct(s4$p_orp_higher_avg)` of our simulated
+histories, and in `r pct(s4$p_run_out)` of them a 4% withdrawal empties the
+account before age `r DEATH_AGE`.
+
+Your situation should decide it:
+
+* **Lower risk tolerance, a family history of long lives, or no other
+  savings:** TRS. Its income cannot run out, and longevity is exactly the risk
+  it insures.
+* **Higher risk tolerance, other assets such as a spouse's pension, or a
+  strong wish to leave an inheritance:** the ORP, with withdrawals of 4% or
+  less and a willingness to cut spending after bad market years.
+* **Unsure whether you'll stay at CUNY:** the ORP's account goes with you,
+  which this report does not model.
+
+**Limits of this analysis.** The bootstrap reuses about 20 years of history,
+a period with unusually strong US stock returns and low interest rates. The
+future could be harsher. Resampling single months also ignores runs of good or
+bad years, which matter for retirees. Taxes, fees and changes to plan rules are
+not modelled. Treat the percentages as rough guides, not guarantees.
